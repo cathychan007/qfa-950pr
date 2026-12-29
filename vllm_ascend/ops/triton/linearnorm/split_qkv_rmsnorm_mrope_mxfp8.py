@@ -287,7 +287,36 @@ def _gate_direct_kernel(X, G, OUT, BLOCK: tl.constexpr):
 
 
 @tla.jit
-def _tla_qfa_sigmoid_mul_optimized_kernel(X, G, OUT, size, BLOCK: tl.constexpr, CORES: tl.constexpr, SINGLE: tl.constexpr):
+def _gate_linear_kernel(X, G, OUT, BLOCK: tl.constexpr):
+    # The launcher selects an exact whole number of tiles, one per active core.
+    xb = tla.alloc((BLOCK,), tl.bfloat16)
+    gb = tla.alloc((BLOCK,), tl.bfloat16)
+    ob = tla.alloc((BLOCK,), tl.bfloat16)
+    with tla.scope.vector():
+        start = tla.program_id(0) * BLOCK
+        tla.load_gm_to_ub(tla.view(X + start, (BLOCK,)), xb)
+        tla.load_gm_to_ub(tla.view(G + start, (BLOCK,)), gb)
+        tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
+        tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
+        with tla.scope.simd():
+            one = simd.vdup(1.0, tl.float32)
+            zero = simd.vdup(0.0, tl.float32)
+            for i in tla.range(BLOCK // 512):
+                for j in tl.static_range(8):
+                    offset = i * 512 + j * 64
+                    x = simd.vlds(xb[offset], dist="UNPK_B16")
+                    g = simd.vextf(simd.vlds(gb[offset], dist="UNPK_B16"), tl.float32)
+                    sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
+                    weight = simd.vcvt(sig, tl.bfloat16)
+                    out = simd.vmul(x, weight)
+                    simd.vsts(ob[offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
+        tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
+        tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
+        tla.store_ub_to_gm(ob, tla.view(OUT + start, (BLOCK,)))
+
+
+@tla.jit
+def _tla_qfa_sigmoid_mul_optimized_kernel(X, G, OUT, size, BLOCK: tl.constexpr, CORES: tl.constexpr, SINGLE: tl.constexpr, FULL: tl.constexpr):
     # One tile per core needs no bank reuse signals.
     BANKS: tl.constexpr = 1 if SINGLE else 2
     xb = tla.alloc((BANKS, BLOCK), tl.bfloat16)
@@ -302,7 +331,7 @@ def _tla_qfa_sigmoid_mul_optimized_kernel(X, G, OUT, size, BLOCK: tl.constexpr, 
         for tile in tla.range(pid, tla.cdiv(size, BLOCK), CORES):
             bank = (tile // CORES) % BANKS
             start = tile * BLOCK
-            live = tla.minimum(size - start, BLOCK)
+            live = BLOCK if FULL else tla.minimum(size - start, BLOCK)
             if not SINGLE:
                 tla.sync.wait_flag(PIPE.V, PIPE.MTE2, bank)
             tla.load_gm_to_ub(tla.view(X + start, (1, live)), tla.subview(xb, (bank, 0), (1, live)))
@@ -532,11 +561,21 @@ def triton_qfa_sigmoid_mul(x, gate, out):
         if size % tile == 0:
             _gate_direct_kernel[(size // tile,)](x, gate, out, tile)
             return out
+    # Use up to seven 4096-element tiles per core. Beyond that, the
+    # original 8192-element tile covers the same work in four passes.
+    short_multi = cores * 8192 < size <= cores * (7 * 4096)
+    if short_multi:
+        block = 4096
     single = size <= cores * 8192
     if single:
         per_core = (size + cores - 1) // cores
         block = max(256, 1 << (per_core - 1).bit_length())
-    _tla_qfa_sigmoid_mul_optimized_kernel[(cores,)](x, gate, out, size, block, cores, single)
+        # A partially occupied wave can use the exact number of tiles.
+        if block >= 2048 and size % block == 0 and size // block <= cores * 2 // 3:
+            _gate_linear_kernel[(size // block,)](x, gate, out, block)
+            return out
+    full = short_multi and size % block == 0
+    _tla_qfa_sigmoid_mul_optimized_kernel[(cores,)](x, gate, out, size, block, cores, single, full)
     return out
 
 

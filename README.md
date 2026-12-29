@@ -1,5 +1,9 @@
 # Ascend 950PR · QFA 算子交付包
 
+当前主文件采用 [Gate 第三轮](gate-r3/README.md) 的独立实现，预处理不变。[44 个规格](gate-r3/final.csv) 中有 28 个对应原 TP1/TP2 表，几何平均相对原始 Triton 为 1.321×，相对上一版 TLA 为 1.030×。从 a189ec9 更新可使用 [增量补丁](gate-r3/a189ec9-to-gate-r3.patch)。在 gate-r3 目录执行 `bash retest.sh` 可单独复测。
+
+## 上一版的历史报告
+
 打开 [report.html](report.html) 查看中文报告，支持离线阅读和浏览器打印。[summary.csv](summary.csv) 汇总 33 个规格，单位为 μs。预处理支持的 12 组等权几何平均加速 2.57×，其中 11 组达到 2×。Gate 全部 33 组为 1.28×，只有 TP2 单行在两轮均达到 2×。性能基线为 [vllm-ascend #28504](https://github.com/vllm-project/vllm-ascend/pull/28504) 提交 `251298565f73c69c12602c321c6c26f7153e9592`，计时范围为两个独立内核。没有改动 Attention，也没有合并这两个算子。
 
 ## 使用最终代码
@@ -11,7 +15,7 @@
 | #28504 指定提交中的原始 Triton 文件 | [原版到最终版](patches/pr28504-to-final.patch) |
 | 已替换成上一轮 reverse.py 的工作树 | [仅更新 Gate](patches/reverse-to-gate.patch) |
 
-在目标仓库根目录先运行 `git apply --check <补丁路径>`，再运行 `git apply <补丁路径>`。最终文件 SHA-256 为 `1f10fe1f106440d53804700f4ea54901704d483c9a93b69de545769425b83107`。代码需要支持 TLA 的 Triton Ascend。分发条件和原有回退路径均保留。未进行 vLLM 整模型测试。
+在目标仓库根目录先运行 `git apply --check <补丁路径>`，再运行 `git apply <补丁路径>`。最终文件 SHA-256 为 `cdab46e9308a108e7b823f70231af3084218a52600edcae7059305fe53a31f14`。代码需要支持 TLA 的 Triton Ascend。分发条件和原有回退路径均保留。未进行 vLLM 整模型测试。
 
 ## 离线验证
 
@@ -51,4 +55,4 @@ cd ..
 bash profile_gate.sh
 ```
 
-复测示例使用最终文件。要还原历史预处理版本，可将预处理命令的候选改为 `reverse.py`。预处理的 tp1、tp2 测试会在临时副本中放开入口检查，禁止用这些临时文件覆盖正式实现。V3 仅供附加回归对照，所有主性能数据均以原始 Triton 为基线。硬件计数器脚本对应 1 号物理卡和 56 个向量核。
+以上历史复测示例使用 a189ec9 的 optimized.py。要还原历史预处理版本，可将预处理命令的候选改为 `reverse.py`。预处理的 tp1、tp2 测试会在临时副本中放开入口检查，禁止用这些临时文件覆盖正式实现。V3 仅供附加回归对照，所有主性能数据均以原始 Triton 为基线。硬件计数器脚本对应 1 号物理卡和 56 个向量核。

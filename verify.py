@@ -17,18 +17,19 @@ if not __debug__:
 def unchanged(path):
     nodes = ast.parse(path.read_bytes()).body
     return [ast.dump(n) for n in nodes if "sigmoid_mul" not in getattr(n, "name", "")
-            and getattr(n, "name", "") != "_gate_direct_kernel"]
+            and not getattr(n, "name", "").startswith("_gate_")]
 
 
 def main():
     for line in (root / "SHA256SUMS").read_text(encoding="utf8").splitlines():
         digest, name = line.split("  ", 1)
         assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
-    assert (root / rel).read_bytes() == (root / ops / "optimized.py").read_bytes() == (root / "gate" / rel.name).read_bytes()
+    assert (root / rel).read_bytes() == (root / "gate-r3" / rel.name).read_bytes()
+    assert (root / "gate-r3/reference/optimized.py").read_bytes() == (root / ops / "optimized.py").read_bytes() == (root / "gate" / rel.name).read_bytes()
     assert unchanged(root / rel) == unchanged(root / ops / "reverse.py")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "qfa"
-        shutil.copytree(root, work, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(root, work, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
         if shutil.which("git"):
             for source, patch in [("original", "pr28504-to-final"), ("reverse", "reverse-to-gate")]:
                 shutil.copyfile(work / ops / (source + ".py"), work / rel)
@@ -42,9 +43,11 @@ def main():
         subprocess.run(py + ["-m", "unittest", "experiments.lib.tla_tuning.test_qfa_profile",
                              "experiments.lib.tla_tuning.test_qfa_schedule", "experiments.lib.tla_tuning.test_qfa_pr"],
                        cwd=work / "qfa-rsi", check=True)
+        subprocess.run(py + ["gate-r3/summary.py"], cwd=work, check=True)
+        subprocess.run(py + ["gate-r3/check.py"], cwd=work, check=True)
         for script in ["prep/replay.py", "gate/replay.py", "counters/analyze.py", "report.py"]:
             subprocess.run(py + [script], cwd=work, check=True)
-        for name in ["prep/results.csv", "gate/gate.csv", "gate/results.csv", "counters/medians.csv",
+        for name in ["gate-r3/final.csv", "gate-r3/results.csv", "prep/results.csv", "gate/gate.csv", "gate/results.csv", "counters/medians.csv",
                      "summary.csv", "report.html"]:
             assert (work / name).read_bytes() == (root / name).read_bytes(), name
         print("All tables and the report reproduced successfully.")

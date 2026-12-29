@@ -1,0 +1,677 @@
+--- a/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
++++ b/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
+@@ -5,9 +5,13 @@
+ from collections.abc import Callable
+ 
+ import torch
+-from vllm.triton_utils import tl, triton
+-
+-from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
++from vllm.triton_utils import tl
++
++import triton.language.extra.tla as tla
++from triton.language.extra.tla import simd
++from triton.language.extra.tla.sync import PIPE
++
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+ 
+ # Use the existing split path for small prefill batches and decode.
+ MIN_PREFILL_TOKENS = 1024
+@@ -27,244 +31,339 @@
+ _HEAD_LAYOUTS = frozenset({(4, 1), (8, 1), (8, 2), (16, 1)})
+ 
+ 
+-@triton.jit
+-def _rotary_rows(
+-    positions,
+-    table,
+-    rows,
+-    n,
+-    stride,
+-    limit,
+-    ROWS: tl.constexpr,
+-    R: tl.constexpr,
+-    HEIGHT: tl.constexpr,
+-    WIDTH: tl.constexpr,
++@tla.jit
++def _tla_packed_prefill_reverse_kernel(
++    projection, q_weight, k_weight, rotary_table, v_reciprocal, slots, positions,
++    stride, limit, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, q_out, scale_out, gate_out,
++    k_cache, v_cache, k_scale_cache, n, pages, pitch, EPS: tl.constexpr,
++    HQ: tl.constexpr, HK: tl.constexpr, D: tl.constexpr, CORES: tl.constexpr,
++    Q_HEAD_TILE: tl.constexpr, KV_TILE: tl.constexpr, PACK: tl.constexpr, TEXT_ONLY: tl.constexpr,
+ ):
+-    # A zero axis stride maps all three axes to the same text position.
+-    col = tl.arange(0, R)
+-    lane = col % (R // 2)
+-    use_height = ((lane % 3) == 1) & (lane < 3 * HEIGHT)
+-    use_width = ((lane % 3) == 2) & (lane < 3 * WIDTH)
+-    axis = tl.where(use_height, 1, tl.where(use_width, 2, 0))
+-    valid = rows[:, None] < n
+-    pos = tl.load(positions + rows[:, None] + axis[None, :] * stride, valid, other=0)
+-    index = tl.minimum(tl.maximum(pos, 0), limit - 1).to(tl.int32) * R + col[None, :]
+-    values = tl.load(table + index, valid, other=0).to(tl.float32)
+-    cos = extract_slice(values, offsets=(0, 0), sizes=(ROWS, R // 2), strides=(1, 1))
+-    sin = extract_slice(values, offsets=(0, R // 2), sizes=(ROWS, R // 2), strides=(1, 1))
+-    return cos, sin
+-
+-
+-@triton.jit
+-def _rmsnorm_mrope(x, weight, cos, sin, EPS: tl.constexpr, M: tl.constexpr, D: tl.constexpr, R: tl.constexpr):
+-    values = x.to(tl.float32)
+-    inv = 1 / tl.sqrt(tl.sum(values * values, axis=1) / D + EPS)
+-    y = (values * inv[:, None]) * weight[None, :]
+-    a = extract_slice(y, offsets=(0, 0), sizes=(M, R // 2), strides=(1, 1))
+-    b = extract_slice(y, offsets=(0, R // 2), sizes=(M, R // 2), strides=(1, 1))
+-    left = (-b) * sin + a * cos
+-    right = a * sin + b * cos
+-    y = insert_slice(y, left, offsets=(0, 0), sizes=(M, R // 2), strides=(1, 1))
+-    return insert_slice(y, right, offsets=(0, R // 2), sizes=(M, R // 2), strides=(1, 1))
+-
+-
+-@triton.jit
+-def _mx_groups(x):
+-    # Default DynamicMxQuant scale_alg=0. Extract floor(log2(amax))
+-    # directly from FP32, then subtract E4M3's maximum exponent.
+-    peak = tl.max(tl.abs(x), axis=1)
+-    exponent = tl.maximum((peak.to(tl.int32, bitcast=True) >> 23) - 8, 1)
+-    inverse_scale = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+-    normalized = x * inverse_scale[:, None]
+-    data = tl.minimum(tl.maximum(normalized, -448.0), 448.0).to(tl.float8e4nv)
+-    return data.to(tl.uint8, bitcast=True), tl.where(peak == 0, 0, exponent).to(tl.uint8)
+-
+-
+-@triton.jit
+-def _store_kv_tile(
+-    k_cache,
+-    v_cache,
+-    k_scale_cache,
+-    slots,
+-    k8,
+-    v8,
+-    scales,
+-    head,
+-    start,
+-    n,
+-    pages,
+-    pitch,
+-    D: tl.constexpr,
+-    TILE: tl.constexpr,
+-    GROUP: tl.constexpr,
+-    PAGE: tl.constexpr,
+-):
+-    # PA_NZ payload [head, group, row, channel] and K scale
+-    # [head, row tile, group pair, row within tile, pair lane].
+-    GROUPS: tl.constexpr = D // GROUP
+-    HEAD_BYTES: tl.constexpr = PAGE * D
+-    SCALE_HEAD_BYTES: tl.constexpr = PAGE * GROUPS
+-    SCALE_TILE_BYTES: tl.constexpr = TILE * GROUPS
+-    rows = start + tl.arange(0, TILE)
+-    slot = tl.load(slots + rows, mask=rows < n, other=-1)
+-    first = tl.load(slots + start)
+-    contiguous = tl.sum((slot == first + tl.arange(0, TILE)).to(tl.int32), 0) == TILE
+-    # TILE divides PAGE. An aligned complete tile fits in one physical page.
+-    if first >= 0 and first < pages * PAGE and first % TILE == 0 and contiguous:
+-        page_base = (first // PAGE).to(tl.int64) * pitch
+-        first_row = first % PAGE
+-        offsets = tl.arange(0, GROUPS)[:, None] * (PAGE * GROUP) + tl.arange(0, TILE * GROUP)[None, :]
+-        tile_offsets = page_base + head * HEAD_BYTES + first_row * GROUP + offsets
+-        kt = tl.permute(k8.reshape(TILE, GROUPS, GROUP), (1, 0, 2)).reshape(GROUPS, TILE * GROUP)
+-        vt = tl.permute(v8.reshape(TILE, GROUPS, GROUP), (1, 0, 2)).reshape(GROUPS, TILE * GROUP)
+-        tl.store(k_cache + tile_offsets, kt)
+-        tl.store(v_cache + tile_offsets, vt)
+-        packed = tl.permute(scales.reshape(TILE, GROUPS // 2, 2), (1, 0, 2))
+-        scale_tile_base = page_base + head * SCALE_HEAD_BYTES + (first_row // TILE) * SCALE_TILE_BYTES
+-        tl.store(k_scale_cache + scale_tile_base + tl.arange(0, SCALE_TILE_BYTES), packed.reshape(SCALE_TILE_BYTES))
+-    else:
+-        page = tl.maximum(slot, 0) // PAGE
+-        page_rows = tl.maximum(slot, 0) % PAGE
+-        valid = (slot >= 0) & (page < pages)
+-        page_bases = page.to(tl.int64) * pitch
+-        channels = tl.arange(0, D)
+-        column = (channels // GROUP) * (PAGE * GROUP) + channels % GROUP
+-        scatter_offsets = (page_bases + head * HEAD_BYTES + page_rows * GROUP)[:, None] + column[None, :]
+-        tl.store(k_cache + scatter_offsets, k8.reshape(TILE, D), valid[:, None])
+-        tl.store(v_cache + scatter_offsets, v8, valid[:, None])
+-        group = tl.arange(0, GROUPS)
+-        scale_row_bases = (
+-            page_bases + head * SCALE_HEAD_BYTES + (page_rows // TILE) * SCALE_TILE_BYTES + (page_rows % TILE) * 2
+-        )
+-        scale_column = (group // 2) * (TILE * 2) + group % 2
+-        tl.store(
+-            k_scale_cache + scale_row_bases[:, None] + scale_column[None, :],
+-            scales.reshape(TILE, GROUPS),
+-            valid[:, None],
+-        )
+-
+-
+-@triton.jit(do_not_specialize=["n", "pages", "stride", "limit", "pitch"])
+-def _split_qkv_rmsnorm_mrope_mxfp8_kernel(
+-    projection,
+-    q_weight,
+-    k_weight,
+-    rotary_table,
+-    v_reciprocal,
+-    slots,
+-    positions,
+-    stride,
+-    limit,
+-    HEIGHT: tl.constexpr,
+-    WIDTH: tl.constexpr,
+-    q_out,
+-    scale_out,
+-    gate_out,
+-    k_cache,
+-    v_cache,
+-    k_scale_cache,
+-    n,
+-    pages,
+-    pitch,
+-    EPS: tl.constexpr,
+-    HQ: tl.constexpr,
+-    HK: tl.constexpr,
+-    D: tl.constexpr,
+-    R: tl.constexpr,
+-    Q_TILE: tl.constexpr,
+-    KV_TILE: tl.constexpr,
+-    GROUP: tl.constexpr,
+-    PAGE: tl.constexpr,
+-):
+-    GROUPS: tl.constexpr = D // GROUP
+-    PROJECTION_WIDTH: tl.constexpr = (HQ + HK) * 2 * D
+-    qw = tl.load(q_weight + tl.arange(0, D))
+-    kw = tl.load(k_weight + tl.arange(0, D))
+-    qw = (qw.to(tl.float32) + 1.0).to(qw.dtype)
+-    kw = (kw.to(tl.float32) + 1.0).to(kw.dtype)
+-    # Each Q tile covers 32 heads across all rows.
+-    for i in range(tl.program_id(0), tl.cdiv(n, Q_TILE), tl.num_programs(0)):
+-        q_rows = i * Q_TILE + tl.arange(0, Q_TILE)
+-        c, s = _rotary_rows(positions, rotary_table, q_rows, n, stride, limit, Q_TILE, R, HEIGHT, WIDTH)
+-        qg = tl.load(
+-            projection + q_rows[:, None] * PROJECTION_WIDTH + tl.arange(0, HQ * 2 * D)[None, :],
+-            q_rows[:, None] < n,
+-            other=0,
+-        ).reshape(Q_TILE * HQ, 2 * D)
+-        q = extract_slice(qg, offsets=(0, 0), sizes=(Q_TILE * HQ, D), strides=(1, 1))
+-        gate = extract_slice(qg, offsets=(0, D), sizes=(Q_TILE * HQ, D), strides=(1, 1))
+-        tl.store(
+-            gate_out + q_rows[:, None] * (HQ * D) + tl.arange(0, HQ * D)[None, :],
+-            gate.reshape(Q_TILE, HQ * D),
+-            q_rows[:, None] < n,
+-        )
+-        cq = tl.broadcast_to(c[:, None, :], (Q_TILE, HQ, R // 2)).reshape(Q_TILE * HQ, R // 2)
+-        sq = tl.broadcast_to(s[:, None, :], (Q_TILE, HQ, R // 2)).reshape(Q_TILE * HQ, R // 2)
+-        y = _rmsnorm_mrope(q, qw, cq, sq, EPS, Q_TILE * HQ, D, R)
+-        q8, qs = _mx_groups(y.to(tl.bfloat16).to(tl.float32).reshape(Q_TILE * HQ * GROUPS, GROUP))
+-        tl.store(
+-            q_out + q_rows[:, None] * (HQ * D) + tl.arange(0, HQ * D)[None, :],
+-            q8.reshape(Q_TILE, HQ * D),
+-            q_rows[:, None] < n,
+-        )
+-        tl.store(
+-            scale_out + q_rows[:, None] * (HQ * GROUPS) + tl.arange(0, HQ * GROUPS)[None, :],
+-            qs.reshape(Q_TILE, HQ * GROUPS),
+-            q_rows[:, None] < n,
+-        )
+-
+-    # Each iteration handles one KV head and one scale tile, masking the tail.
+-    for j in range(tl.program_id(0), tl.cdiv(n, KV_TILE) * HK, tl.num_programs(0)):
+-        head = j % HK
+-        start = (j // HK) * KV_TILE
+-        kv_rows = start + tl.arange(0, KV_TILE)
+-        d = tl.arange(0, D)
+-        ck, sk = _rotary_rows(positions, rotary_table, kv_rows, n, stride, limit, KV_TILE, R, HEIGHT, WIDTH)
+-        k = tl.load(
+-            projection + kv_rows[:, None] * PROJECTION_WIDTH + (2 * HQ + head) * D + d[None, :],
+-            kv_rows[:, None] < n,
+-            other=0,
+-        )
+-        v = tl.load(
+-            projection + kv_rows[:, None] * PROJECTION_WIDTH + (2 * HQ + HK + head) * D + d[None, :],
+-            kv_rows[:, None] < n,
+-            other=0,
+-        )
+-        v_scale = tl.load(v_reciprocal + head * D + d).to(tl.float32)
+-        z = _rmsnorm_mrope(k, kw, ck, sk, EPS, KV_TILE, D, R)
+-        k8, ks = _mx_groups(z.to(tl.bfloat16).to(tl.float32).reshape(KV_TILE * GROUPS, GROUP))
+-        val = v.to(tl.float32) * v_scale[None, :]
+-        v8 = tl.minimum(tl.maximum(val, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+-        _store_kv_tile(
+-            k_cache,
+-            v_cache,
+-            k_scale_cache,
+-            slots,
+-            k8,
+-            v8,
+-            ks,
+-            head,
+-            start,
+-            n,
+-            pages,
+-            pitch,
+-            D,
+-            KV_TILE,
+-            GROUP,
+-            PAGE,
+-        )
+-
+-
+-@triton.jit(do_not_specialize=["size"])
+-def _qfa_sigmoid_mul_kernel(x, gate, out, size, BLOCK: tl.constexpr):
+-    for i in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
+-        index = i * BLOCK + tl.arange(0, BLOCK)
+-        valid = index < size
+-        values = tl.load(x + index, mask=valid, other=0.0)
+-        logits = tl.load(gate + index, mask=valid, other=0.0)
+-        # Match the original BF16 sigmoid boundary before multiplying.
+-        weight = tl.sigmoid(logits.to(tl.float32)).to(logits.dtype)
+-        tl.store(out + index, values * weight, mask=valid)
++    ROW_WIDTH: tl.constexpr = (HQ + HK) * 2 * D
++    # Q tiles span all heads. KV tiles cover one head and whole 16-row scale tiles.
++    HEADS: tl.constexpr = (HQ, 1)
++    COUNT: tl.constexpr = (Q_HEAD_TILE, KV_TILE)
++    ROWS: tl.constexpr = (Q_HEAD_TILE // HQ, KV_TILE)
++    WIDTHS: tl.constexpr = (HQ * 2 * D, D)
++    STEP: tl.constexpr = (2 * D, D)
++    STREAMS: tl.constexpr = (1, HK)
++    BANKS: tl.constexpr = (2, 1)
++    with tla.scope.vector():
++        for kind in tl.static_range(2):
++            weight = tla.alloc((D,), tl.bfloat16)
++            tiles = tla.alloc((BANKS[kind] * ROWS[kind], WIDTHS[kind]), tl.bfloat16)
++            trig = tla.alloc((ROWS[kind] * 128,), tl.float32)
++            sums = tla.alloc((64,), tl.float32)
++            norms = tla.alloc((64,), tl.float32)
++            peaks = tla.alloc((COUNT[kind] * 8,), tl.float32)
++            if kind == 0 or PACK == 1:
++                payload = tla.alloc((COUNT[kind] * D,), tl.uint8)
++            else:
++                payload = tla.alloc((KV_TILE * D // 4,), tl.int32)
++            scales = tla.alloc((COUNT[kind] * 8,), tl.uint8)
++            if kind == 0:
++                tla.load_gm_to_ub(tla.view(q_weight, (D,)), weight)
++            else:
++                tla.load_gm_to_ub(tla.view(k_weight, (D,)), weight)
++                reciprocal = tla.alloc((HK * D,), v_reciprocal.dtype.element_ty)
++                values = tla.alloc((KV_TILE, D), tl.bfloat16)
++                v_bytes = tla.alloc((KV_TILE * D // PACK,), v_cache.dtype.element_ty)
++                tla.load_gm_to_ub(tla.view(v_reciprocal, (HK * D,)), reciprocal)
++            # Only reuse a Q tile after both the gate copy and the vector math are done.
++            for slot in tl.static_range(BANKS[kind]):
++                tla.sync.set_flag(PIPE.V, PIPE.MTE2, slot)
++                if kind == 0:
++                    tla.sync.set_flag(PIPE.MTE3, PIPE.MTE2, slot)
++            if kind == 0:
++                tla.sync.set_flag(PIPE.MTE3, PIPE.V, 0)
++            # Give the partial KV wave to the cores that finish Q first.
++            start = tla.program_id(0) if kind == 0 else CORES - 1 - tla.program_id(0)
++            for job in tla.range(start, tla.cdiv(n, ROWS[kind]) * STREAMS[kind], CORES):
++                bank = (job // CORES) % BANKS[kind]
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, bank)
++                if kind == 0:
++                    tla.sync.wait_flag(PIPE.MTE3, PIPE.MTE2, bank)
++                inputs = tla.subview(tiles, (bank * ROWS[kind], 0), (ROWS[kind], WIDTHS[kind]))
++                first = job // STREAMS[kind] * ROWS[kind]
++                kh = job % STREAMS[kind]
++                live = tla.minimum(ROWS[kind], n - first)
++                base = first * ROW_WIDTH
++                if kind == 1:
++                    base += (2 * HQ + kh) * D
++                    source_v = tla.view(projection + base + HK * D, (live, D), strides=(ROW_WIDTH, 1))
++                    tla.load_gm_to_ub(source_v, tla.subview(values, (0, 0), (live, D)))
++                src = tla.view(projection + base, (live, WIDTHS[kind]), strides=(ROW_WIDTH, 1))
++                tla.load_gm_to_ub(src, tla.subview(inputs, (0, 0), (live, WIDTHS[kind])))
++                tla.sync.set_flag(PIPE.MTE2, PIPE.V, bank)
++                packed = tla.reshape(inputs, (COUNT[kind], STEP[kind]))
++                if kind == 0:
++                    tla.sync.set_flag(PIPE.MTE2, PIPE.MTE3, bank)
++                    tla.sync.wait_flag(PIPE.MTE2, PIPE.MTE3, bank)
++                    gates = tla.subview(packed, (0, D), (live * HQ, D))
++                    tla.store_ub_to_gm(gates, tla.view(gate_out + first * HQ * D, (live * HQ, D)))
++
++                    tla.sync.set_flag(PIPE.MTE3, PIPE.MTE2, bank)
++                with tla.scope.simt():
++                    col = tl.arange(0, ROWS[kind] * 32)
++                    r = col >> 5
++                    lane = col & 31
++                    if TEXT_ONLY:
++                        pos = tl.load(positions + first + r, r < live, other=0)
++                    else:
++                        axis = tl.where((lane % 3 == 1) & (lane < 3 * HEIGHT), 1,
++                                        tl.where((lane % 3 == 2) & (lane < 3 * WIDTH), 2, 0))
++                        pos = tl.load(positions + first + r + axis.to(tl.int64) * stride, r < live, other=0)
++                    pos = tl.minimum(tl.maximum(pos.to(tl.int64), 0), limit.to(tl.int64) - 1)
++                    idx = (pos.to(tl.int32) << 6) | lane
++                    trig_ptr = tla.simt.to_ptr(trig) + ((r << 7) | lane)
++                    cos = tl.load(rotary_table + idx).to(tl.float32)
++                    sin = tl.load(rotary_table + idx + 32).to(tl.float32)
++                    tl.store(trig_ptr, cos)
++                    tl.store(trig_ptr + 32, cos)
++                    tl.store(trig_ptr + 64, sin)
++                    tl.store(trig_ptr + 96, sin)
++
++                if kind == 0:
++                    tla.sync.wait_flag(PIPE.MTE3, PIPE.V, 0)
++                tla.sync.wait_flag(PIPE.MTE2, PIPE.V, bank)
++                with tla.scope.simd():
++                    low = simd.pset(32, simd.PAT.VL32)
++                    high = simd.pnot(low)
++                    index = simd.vxor(simd.vbitcast(simd.vci(0), "uint32"), simd.vdup(32, tl.uint32))
++                    # Make the rounded RMSNorm factors reusable across all heads in this tile.
++                    w0 = simd.vextf(simd.vlds(weight[0], dist="UNPK_B16"), tl.float32)
++                    w0 = simd.vextf(simd.vcvt(simd.vadds(w0, 1.0), tl.bfloat16), tl.float32)
++                    w1 = simd.vextf(simd.vlds(weight[64], dist="UNPK_B16"), tl.float32)
++                    w1 = simd.vextf(simd.vcvt(simd.vadds(w1, 1.0), tl.bfloat16), tl.float32)
++                    w2 = simd.vextf(simd.vlds(weight[128], dist="UNPK_B16"), tl.float32)
++                    w2 = simd.vextf(simd.vcvt(simd.vadds(w2, 1.0), tl.bfloat16), tl.float32)
++                    w3 = simd.vextf(simd.vlds(weight[192], dist="UNPK_B16"), tl.float32)
++                    w3 = simd.vextf(simd.vcvt(simd.vadds(w3, 1.0), tl.bfloat16), tl.float32)
++                    for i in tla.range(live * HEADS[kind]):
++                        # Pair adjacent 64-channel sums before the horizontal reduction.
++                        a = simd.vextf(simd.vlds(packed[i, 0], dist="UNPK_B16"), tl.float32)
++                        b = simd.vextf(simd.vlds(packed[i, 64], dist="UNPK_B16"), tl.float32)
++                        c = simd.vextf(simd.vlds(packed[i, 128], dist="UNPK_B16"), tl.float32)
++                        fourth = simd.vextf(simd.vlds(packed[i, 192], dist="UNPK_B16"), tl.float32)
++                        ab = simd.vadd(simd.vmul(a, a), simd.vmul(b, b))
++                        cd = simd.vadd(simd.vmul(c, c), simd.vmul(fourth, fourth))
++                        ss = simd.vcadd(simd.vadd(ab, cd))
++                        simd.vsts(sums[i], ss, dist="ONEPT_B32")
++                    simd.membar("VST_VLD")
++                    # Compute up to 64 independent RMS factors with one vector division.
++                    variance = simd.vadds(simd.vmuls(simd.vlds(sums[0]), 1.0 / D), EPS)
++                    factors = simd.vdiv(simd.vdup(1.0, tl.float32), simd.vsqrt(variance))
++                    simd.vsts(norms[0], factors)
++                    simd.membar("VST_VLD")
++                    for i in tla.range(live * HEADS[kind]):
++                        # Read only the live RMS factors. Unused lanes never reach a store to GM.
++                        a = simd.vextf(simd.vlds(packed[i, 0], dist="UNPK_B16"), tl.float32)
++                        b = simd.vextf(simd.vlds(packed[i, 64], dist="UNPK_B16"), tl.float32)
++                        c = simd.vextf(simd.vlds(packed[i, 128], dist="UNPK_B16"), tl.float32)
++                        fourth = simd.vextf(simd.vlds(packed[i, 192], dist="UNPK_B16"), tl.float32)
++                        inv = simd.vlds(norms[i], dist="BRC_B32")
++                        for chunk in tl.static_range(D // 64):
++                            x = a if chunk == 0 else b if chunk == 1 else c if chunk == 2 else fourth
++                            factor = w0 if chunk == 0 else w1 if chunk == 1 else w2 if chunk == 2 else w3
++                            y = simd.vmul(simd.vmul(x, inv), factor)
++                            if chunk == 0:
++                                pair = simd.vselr(y, index)
++                                signed = simd.vsel(low, simd.vmuls(pair, -1.0), pair)
++                                offset = (i // HEADS[kind]) * 128
++                                left = simd.vmul(signed, simd.vlds(trig[offset + 64]))
++                                right = simd.vmul(y, simd.vlds(trig[offset]))
++                                y = simd.vadd(left, right)
++                            rounded = simd.vextf(simd.vcvt(y, tl.bfloat16), tl.float32)
++                            # Two independent MX groups in a single 64-lane FP32 register.
++                            mag = simd.vabs(rounded)
++                            lo = simd.vcmax(mag, mask=low)
++                            hi = simd.vcmax(mag, mask=high)
++                            simd.vsts(peaks[i * 8 + chunk * 2], lo, dist="ONEPT_B32")
++                            simd.vsts(peaks[i * 8 + chunk * 2 + 1], hi, dist="ONEPT_B32")
++                            maximum = simd.vsel(low, simd.vdupv(lo), simd.vdupv(hi))
++                            # Subtract the FP32 exponent field directly, clamping the inverse at 2**126.
++                            biased = simd.vand(simd.vbitcast(maximum, "uint32"), simd.vdup(0x7f800000, tl.uint32))
++                            adjusted_exp = simd.vmax(biased, simd.vdup(9 << 23, tl.uint32))
++                            inv_bits = simd.vsub(simd.vdup(262 << 23, tl.uint32), adjusted_exp)
++                            multiplier = simd.vbitcast(inv_bits, "float32")
++                            scaled = simd.vmul(rounded, multiplier)
++                            fp8 = simd.vcvt(simd.vmins(simd.vmaxs(scaled, -448.0), 448.0), tl.float8e4nv)
++                            if kind == 0 or PACK == 1:
++                                simd.vsts(payload[i * D + chunk * 64], simd.vbitcast(fp8, "uint32"), dist="PK4_B32")
++                            else:
++                                k_packed = simd.vpack(simd.vpack(simd.vbitcast(fp8, "uint32")))
++                                simd.vsts(payload[i * 64 + chunk * 16], simd.vbitcast(k_packed, "int32"),
++                                          mask=simd.pset(32, simd.PAT.VL16))
++                            if kind == 1:
++                                vx = simd.vextf(simd.vlds(values[i, chunk * 64], dist="UNPK_B16"), tl.float32)
++                                if v_reciprocal.dtype.element_ty == tl.float32:
++                                    coeff = simd.vlds(reciprocal[kh * D + chunk * 64])
++                                else:
++                                    scale_v = simd.vlds(reciprocal[kh * D + chunk * 64], dist="UNPK_B16")
++                                    coeff = simd.vextf(scale_v, tl.float32)
++                                value = simd.vmins(simd.vmaxs(simd.vmul(vx, coeff), -448.0), 448.0)
++                                v8 = simd.vbitcast(simd.vcvt(value, tl.float8e4nv), "uint32")
++                                if PACK == 4:
++                                    v_packed = simd.vpack(simd.vpack(v8))
++                                    simd.vsts(v_bytes[i * 64 + chunk * 16], simd.vbitcast(v_packed, "int32"),
++                                              mask=simd.pset(32, simd.PAT.VL16))
++                                else:
++                                    simd.vsts(v_bytes[i * D + chunk * 64], v8, dist="PK4_B32")
++                    simd.membar("VST_VLD")
++                    for p in tl.static_range(COUNT[kind] // 8):
++                        peak = simd.vbitcast(simd.vlds(peaks[p * 64]), "int32")
++                        exponent = simd.vmaxs(simd.vadds(simd.vshrs(peak, 23), -8), 1)
++                        exp = simd.vsel(simd.vcmps(peak, 0, op=simd.CMP.EQ), simd.vdup(0, tl.int32), exponent)
++                        simd.vsts(scales[p * 64], exp, dist="PK4_B32")
++
++                if kind == 0:
++                    tla.sync.set_flag(PIPE.V, PIPE.MTE2, bank)
++                    tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
++                    tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
++                    length = live * HQ
++                    tla.store_ub_to_gm(tla.subview(payload, (0,), (length * D,)),
++                                       tla.view(q_out + first * HQ * D, (length * D,)))
++                    tla.store_ub_to_gm(tla.subview(scales, (0,), (length * 8,)),
++                                       tla.view(scale_out + first * HQ * 8, (length * 8,)))
++                    tla.sync.set_flag(PIPE.MTE3, PIPE.V, 0)
++                else:
++                    # Scatter PA_NZ fragments and scale pairs only for live, in-range slots.
++                    with tla.scope.simt():
++                        d = tl.arange(0, KV_TILE * D // PACK)
++                        r = d // (D // PACK)
++                        slot = tl.load(slots + first + r, r < live, other=-1).to(tl.int64)
++                        valid = (slot >= 0) & (slot < pages.to(tl.int64) * 512)
++                        safe = tl.where(valid, slot, 0)
++                        page = (safe >> 9) * (pitch // PACK)
++                        addr = page + kh.to(tl.int64) * (512 * D // PACK) + (safe & 511) * (32 // PACK)
++                        # Group bits 5..7 select one of eight 512-row fragments per head.
++                        addr += ((d & (224 // PACK)) << 9) | (d % (32 // PACK))
++                        tl.store(k_cache + addr, tl.load(tla.simt.to_ptr(payload) + d), valid)
++                        tl.store(v_cache + addr, tl.load(tla.simt.to_ptr(v_bytes) + d), valid)
++                        g = tl.arange(0, KV_TILE * 8)
++                        slot_g = tl.load(slots + first + g // 8, g // 8 < live, other=-1).to(tl.int64)
++                        valid_g = (slot_g >= 0) & (slot_g < pages.to(tl.int64) * 512)
++                        safe_g = tl.where(valid_g, slot_g, 0)
++                        row = safe_g % 512
++                        offset = (safe_g // 512) * pitch + kh.to(tl.int64) * 4096
++                        offset += (row // 16) * 128 + (row % 16) * 2 + (((g & 6) << 4) | (g & 1))
++                        tl.store(k_scale_cache + offset, tl.load(tla.simt.to_ptr(scales) + g), valid_g)
++                    tla.sync.set_flag(PIPE.V, PIPE.MTE2, bank)
++            for slot in tl.static_range(BANKS[kind]):
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, slot)
++                if kind == 0:
++                    tla.sync.wait_flag(PIPE.MTE3, PIPE.MTE2, slot)
++            if kind == 0:
++                tla.sync.wait_flag(PIPE.MTE3, PIPE.V, 0)
++                tla.sync.barrier(PIPE.ALL)
++
++
++@tla.jit
++def _gate_direct_kernel(X, G, OUT, BLOCK: tl.constexpr):
++    # The launcher selects an exact whole number of tiles, one per active core.
++    xb = tla.alloc((BLOCK,), tl.bfloat16)
++    gb = tla.alloc((BLOCK,), tl.bfloat16)
++    ob = tla.alloc((BLOCK,), tl.bfloat16)
++    with tla.scope.vector():
++        start = tla.program_id(0) * BLOCK
++        tla.load_gm_to_ub(tla.view(X + start, (BLOCK,)), xb)
++        tla.load_gm_to_ub(tla.view(G + start, (BLOCK,)), gb)
++        tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
++        tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
++        with tla.scope.simd():
++            one = simd.vdup(1.0, tl.float32)
++            zero = simd.vdup(0.0, tl.float32)
++            for j in tl.static_range(BLOCK // 64):
++                offset = j * 64
++                x = simd.vlds(xb[offset], dist="UNPK_B16")
++                g = simd.vextf(simd.vlds(gb[offset], dist="UNPK_B16"), tl.float32)
++                sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
++                weight = simd.vcvt(sig, tl.bfloat16)
++                out = simd.vmul(x, weight)
++                simd.vsts(ob[offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
++        tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.store_ub_to_gm(ob, tla.view(OUT + start, (BLOCK,)))
++
++
++@tla.jit
++def _gate_linear_kernel(X, G, OUT, BLOCK: tl.constexpr):
++    # The launcher selects an exact whole number of tiles, one per active core.
++    xb = tla.alloc((BLOCK,), tl.bfloat16)
++    gb = tla.alloc((BLOCK,), tl.bfloat16)
++    ob = tla.alloc((BLOCK,), tl.bfloat16)
++    with tla.scope.vector():
++        start = tla.program_id(0) * BLOCK
++        tla.load_gm_to_ub(tla.view(X + start, (BLOCK,)), xb)
++        tla.load_gm_to_ub(tla.view(G + start, (BLOCK,)), gb)
++        tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
++        tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
++        with tla.scope.simd():
++            one = simd.vdup(1.0, tl.float32)
++            zero = simd.vdup(0.0, tl.float32)
++            for i in tla.range(BLOCK // 512):
++                for j in tl.static_range(8):
++                    offset = i * 512 + j * 64
++                    x = simd.vlds(xb[offset], dist="UNPK_B16")
++                    g = simd.vextf(simd.vlds(gb[offset], dist="UNPK_B16"), tl.float32)
++                    sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
++                    weight = simd.vcvt(sig, tl.bfloat16)
++                    out = simd.vmul(x, weight)
++                    simd.vsts(ob[offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
++        tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.store_ub_to_gm(ob, tla.view(OUT + start, (BLOCK,)))
++
++
++@tla.jit
++def _tla_qfa_sigmoid_mul_optimized_kernel(X, G, OUT, size, BLOCK: tl.constexpr, CORES: tl.constexpr, SINGLE: tl.constexpr, FULL: tl.constexpr):
++    # One tile per core needs no bank reuse signals.
++    BANKS: tl.constexpr = 1 if SINGLE else 2
++    xb = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    gb = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    ob = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    with tla.scope.vector():
++        if not SINGLE:
++            for slot in tl.static_range(2):
++                tla.sync.set_flag(PIPE.V, PIPE.MTE2, slot)
++                tla.sync.set_flag(PIPE.MTE3, PIPE.V, slot)
++        pid = tla.program_id(0)
++        for tile in tla.range(pid, tla.cdiv(size, BLOCK), CORES):
++            bank = (tile // CORES) % BANKS
++            start = tile * BLOCK
++            live = BLOCK if FULL else tla.minimum(size - start, BLOCK)
++            if not SINGLE:
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, bank)
++            tla.load_gm_to_ub(tla.view(X + start, (1, live)), tla.subview(xb, (bank, 0), (1, live)))
++            tla.load_gm_to_ub(tla.view(G + start, (1, live)), tla.subview(gb, (bank, 0), (1, live)))
++            tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
++            if not SINGLE:
++                tla.sync.wait_flag(PIPE.MTE3, PIPE.V, bank)
++            tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
++            with tla.scope.simd():
++                one = simd.vdup(1.0, tl.float32)
++                zero = simd.vdup(0.0, tl.float32)
++                # The input head dimension and BLOCK are multiples of 256, including the tail.
++                for i in tla.range(live // 256):
++                    for j in tl.static_range(4):
++                        offset = i * 256 + j * 64
++                        x = simd.vlds(xb[bank, offset], dist="UNPK_B16")
++                        g = simd.vextf(simd.vlds(gb[bank, offset], dist="UNPK_B16"), tl.float32)
++                        sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
++                        weight = simd.vcvt(sig, tl.bfloat16)
++                        out = simd.vmul(x, weight)
++                        simd.vsts(ob[bank, offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
++            if not SINGLE:
++                tla.sync.set_flag(PIPE.V, PIPE.MTE2, bank)
++            tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
++            tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
++            tla.store_ub_to_gm(tla.subview(ob, (bank, 0), (1, live)), tla.view(OUT + start, (1, live)))
++            if not SINGLE:
++                tla.sync.set_flag(PIPE.MTE3, PIPE.V, bank)
++        if not SINGLE:
++            for slot in tl.static_range(2):
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, slot)
++                tla.sync.wait_flag(PIPE.MTE3, PIPE.V, slot)
+ 
+ 
+ def _valid_packet(cache, hk, device):
+@@ -390,7 +489,14 @@
+     def launch():
+         q, qs, gate = outputs
+         kc, ks, vc, _ = cache
+-        _split_qkv_rmsnorm_mrope_mxfp8_kernel[(get_vectorcore_num(),)](
++        # Use one word per four FP8 channels when every page starts on a word boundary.
++        packed = (kc.stride(0) | kc.storage_offset() | vc.storage_offset()) % 4 == 0
++        cache_dtype = torch.int32 if packed else torch.uint8
++        # Keep enough KV tiles to occupy the cores even for short or byte-scattered batches.
++        kv_rows = 16
++        if packed and n >= 4096:
++            kv_rows = 64 if n >= 8192 else 32
++        _tla_packed_prefill_reverse_kernel[(get_vectorcore_num(),)](
+             projection=x,
+             q_weight=qw,
+             k_weight=kw,
+@@ -405,8 +511,8 @@
+             q_out=q.view(torch.uint8),
+             scale_out=qs,
+             gate_out=gate,
+-            k_cache=kc.view(torch.uint8),
+-            v_cache=vc.view(torch.uint8),
++            k_cache=kc.view(cache_dtype),
++            v_cache=vc.view(cache_dtype),
+             k_scale_cache=ks,
+             n=n,
+             pages=kc.shape[0],
+@@ -415,12 +521,13 @@
+             HQ=hq,
+             HK=hk,
+             D=_HEAD_DIM,
+-            R=_ROTARY_DIM,
+-            # Keep the Q tile at 32 heads in total to bound local scratch space.
+-            Q_TILE=32 // hq,
+-            KV_TILE=_SCALE_ROWS,
+-            GROUP=_MX_GROUP,
+-            PAGE=_PAGE_ROWS,
++            CORES=get_vectorcore_num(),
++            Q_HEAD_TILE=64,
++            KV_TILE=kv_rows,
++            PACK=4 if packed else 1,
++            TEXT_ONLY=positions.ndim == 1,
++            num_warps=8 if kv_rows == 16 else 16,
++            enable_fp_fusion=False,
+         )
+         return outputs
+ 
+@@ -444,8 +551,31 @@
+         and 0 < x.numel() < _INT32_LIMIT
+     ):
+         raise ValueError("Expected contiguous BF16 TND output and matching flattened gate")
+-    block = 8192
+-    _qfa_sigmoid_mul_kernel[(get_vectorcore_num(),)](x, gate, out, x.numel(), block)
++    size = x.numel()
++    block = 16384 if 16 * 1024 * 1024 <= size < 32 * 1024 * 1024 else 8192
++    cores = get_vectorcore_num()
++    if size <= cores * 1024:
++        tile = 256 if size <= cores * 256 else 512 if size <= cores * 512 else 1024
++        if size % 1024 == 0:
++            tile = 1024
++        if size % tile == 0:
++            _gate_direct_kernel[(size // tile,)](x, gate, out, tile)
++            return out
++    # Use up to seven 4096-element tiles per core. Beyond that, the
++    # original 8192-element tile covers the same work in four passes.
++    short_multi = cores * 8192 < size <= cores * (7 * 4096)
++    if short_multi:
++        block = 4096
++    single = size <= cores * 8192
++    if single:
++        per_core = (size + cores - 1) // cores
++        block = max(256, 1 << (per_core - 1).bit_length())
++        # A partially occupied wave can use the exact number of tiles.
++        if block >= 2048 and size % block == 0 and size // block <= cores * 2 // 3:
++            _gate_linear_kernel[(size // block,)](x, gate, out, block)
++            return out
++    full = short_multi and size % block == 0
++    _tla_qfa_sigmoid_mul_optimized_kernel[(cores,)](x, gate, out, size, block, cores, single, full)
+     return out
+ 
+ 
