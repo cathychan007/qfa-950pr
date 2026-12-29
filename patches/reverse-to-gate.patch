@@ -1,0 +1,125 @@
+--- a/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
++++ b/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
+@@ -259,46 +259,82 @@
+ 
+ 
+ @tla.jit
+-def _tla_qfa_sigmoid_mul_v2_kernel(X, G, OUT, size, BLOCK: tl.constexpr, CORES: tl.constexpr):
+-    # Two banks overlap the next GM reads with this tile's vector work and the previous write.
+-    xb = tla.alloc((2, BLOCK), tl.bfloat16)
+-    gb = tla.alloc((2, BLOCK), tl.bfloat16)
+-    ob = tla.alloc((2, BLOCK), tl.bfloat16)
++def _gate_direct_kernel(X, G, OUT, BLOCK: tl.constexpr):
++    # The launcher selects an exact whole number of tiles, one per active core.
++    xb = tla.alloc((BLOCK,), tl.bfloat16)
++    gb = tla.alloc((BLOCK,), tl.bfloat16)
++    ob = tla.alloc((BLOCK,), tl.bfloat16)
+     with tla.scope.vector():
+-        for slot in tl.static_range(2):
+-            tla.sync.set_flag(PIPE.V, PIPE.MTE2, slot)
+-            tla.sync.set_flag(PIPE.MTE3, PIPE.V, slot)
++        start = tla.program_id(0) * BLOCK
++        tla.load_gm_to_ub(tla.view(X + start, (BLOCK,)), xb)
++        tla.load_gm_to_ub(tla.view(G + start, (BLOCK,)), gb)
++        tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
++        tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
++        with tla.scope.simd():
++            one = simd.vdup(1.0, tl.float32)
++            zero = simd.vdup(0.0, tl.float32)
++            for j in tl.static_range(BLOCK // 64):
++                offset = j * 64
++                x = simd.vlds(xb[offset], dist="UNPK_B16")
++                g = simd.vextf(simd.vlds(gb[offset], dist="UNPK_B16"), tl.float32)
++                sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
++                weight = simd.vcvt(sig, tl.bfloat16)
++                out = simd.vmul(x, weight)
++                simd.vsts(ob[offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
++        tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
++        tla.store_ub_to_gm(ob, tla.view(OUT + start, (BLOCK,)))
++
++
++@tla.jit
++def _tla_qfa_sigmoid_mul_optimized_kernel(X, G, OUT, size, BLOCK: tl.constexpr, CORES: tl.constexpr, SINGLE: tl.constexpr):
++    # One tile per core needs no bank reuse signals.
++    BANKS: tl.constexpr = 1 if SINGLE else 2
++    xb = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    gb = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    ob = tla.alloc((BANKS, BLOCK), tl.bfloat16)
++    with tla.scope.vector():
++        if not SINGLE:
++            for slot in tl.static_range(2):
++                tla.sync.set_flag(PIPE.V, PIPE.MTE2, slot)
++                tla.sync.set_flag(PIPE.MTE3, PIPE.V, slot)
+         pid = tla.program_id(0)
+         for tile in tla.range(pid, tla.cdiv(size, BLOCK), CORES):
+-            bank = (tile // CORES) % 2
++            bank = (tile // CORES) % BANKS
+             start = tile * BLOCK
+             live = tla.minimum(size - start, BLOCK)
+-            tla.sync.wait_flag(PIPE.V, PIPE.MTE2, bank)
++            if not SINGLE:
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, bank)
+             tla.load_gm_to_ub(tla.view(X + start, (1, live)), tla.subview(xb, (bank, 0), (1, live)))
+             tla.load_gm_to_ub(tla.view(G + start, (1, live)), tla.subview(gb, (bank, 0), (1, live)))
+             tla.sync.set_flag(PIPE.MTE2, PIPE.V, 0)
+-            tla.sync.wait_flag(PIPE.MTE3, PIPE.V, bank)
++            if not SINGLE:
++                tla.sync.wait_flag(PIPE.MTE3, PIPE.V, bank)
+             tla.sync.wait_flag(PIPE.MTE2, PIPE.V, 0)
+             with tla.scope.simd():
+                 one = simd.vdup(1.0, tl.float32)
++                zero = simd.vdup(0.0, tl.float32)
+                 # The input head dimension and BLOCK are multiples of 256, including the tail.
+                 for i in tla.range(live // 256):
+                     for j in tl.static_range(4):
+                         offset = i * 256 + j * 64
+-                        x = simd.vextf(simd.vlds(xb[bank, offset], dist="UNPK_B16"), tl.float32)
++                        x = simd.vlds(xb[bank, offset], dist="UNPK_B16")
+                         g = simd.vextf(simd.vlds(gb[bank, offset], dist="UNPK_B16"), tl.float32)
+-                        sig = simd.vdiv(one, simd.vadds(simd.vexp(simd.vneg(g)), 1.0))
+-                        weight = simd.vextf(simd.vcvt(sig, tl.bfloat16), tl.float32)
+-                        out = simd.vcvt(simd.vmul(x, weight), tl.bfloat16)
++                        sig = simd.vdiv(one, simd.vadds(simd.vexpdif(zero, g), 1.0))
++                        weight = simd.vcvt(sig, tl.bfloat16)
++                        out = simd.vmul(x, weight)
+                         simd.vsts(ob[bank, offset], simd.vbitcast(out, "uint32"), dist="PK_B32")
+-            tla.sync.set_flag(PIPE.V, PIPE.MTE2, bank)
++            if not SINGLE:
++                tla.sync.set_flag(PIPE.V, PIPE.MTE2, bank)
+             tla.sync.set_flag(PIPE.V, PIPE.MTE3, 0)
+             tla.sync.wait_flag(PIPE.V, PIPE.MTE3, 0)
+             tla.store_ub_to_gm(tla.subview(ob, (bank, 0), (1, live)), tla.view(OUT + start, (1, live)))
+-            tla.sync.set_flag(PIPE.MTE3, PIPE.V, bank)
+-        for slot in tl.static_range(2):
+-            tla.sync.wait_flag(PIPE.V, PIPE.MTE2, slot)
+-            tla.sync.wait_flag(PIPE.MTE3, PIPE.V, slot)
++            if not SINGLE:
++                tla.sync.set_flag(PIPE.MTE3, PIPE.V, bank)
++        if not SINGLE:
++            for slot in tl.static_range(2):
++                tla.sync.wait_flag(PIPE.V, PIPE.MTE2, slot)
++                tla.sync.wait_flag(PIPE.MTE3, PIPE.V, slot)
+ 
+ 
+ def _valid_packet(cache, hk, device):
+@@ -489,7 +525,18 @@
+     size = x.numel()
+     block = 16384 if 16 * 1024 * 1024 <= size < 32 * 1024 * 1024 else 8192
+     cores = get_vectorcore_num()
+-    _tla_qfa_sigmoid_mul_v2_kernel[(cores,)](x, gate, out, size, block, cores)
++    if size <= cores * 1024:
++        tile = 256 if size <= cores * 256 else 512 if size <= cores * 512 else 1024
++        if size % 1024 == 0:
++            tile = 1024
++        if size % tile == 0:
++            _gate_direct_kernel[(size // tile,)](x, gate, out, tile)
++            return out
++    single = size <= cores * 8192
++    if single:
++        per_core = (size + cores - 1) // cores
++        block = max(256, 1 << (per_core - 1).bit_length())
++    _tla_qfa_sigmoid_mul_optimized_kernel[(cores,)](x, gate, out, size, block, cores, single)
+     return out
+ 
+ 

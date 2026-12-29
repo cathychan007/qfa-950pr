@@ -1,0 +1,3 @@
+# Preserve byte-for-byte profiler data and SHA256SUMS across platforms.
+* -text
+*.zip binary
