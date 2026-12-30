@@ -13,8 +13,8 @@ from triton.language.extra.tla.sync import PIPE
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-# Use the existing split path for small prefill batches and decode.
-MIN_PREFILL_TOKENS = 1024
+# The kernel masks partial Q and KV tiles. Skip empty launches only.
+MIN_PREFILL_TOKENS = 1
 
 # PA_NZ payloads use 32-channel fragments. A K-scale tile holds 16 rows of
 # adjacent scale pairs, one scale per fragment. All packet elements are bytes.

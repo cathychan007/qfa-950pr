@@ -1,12 +1,15 @@
 --- a/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
 +++ b/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py
-@@ -5,9 +5,13 @@
+@@ -5,12 +5,16 @@
  from collections.abc import Callable
  
  import torch
 -from vllm.triton_utils import tl, triton
 -
 -from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
+-
+-# Use the existing split path for small prefill batches and decode.
+-MIN_PREFILL_TOKENS = 1024
 +from vllm.triton_utils import tl
 +
 +import triton.language.extra.tla as tla
@@ -14,9 +17,12 @@
 +from triton.language.extra.tla.sync import PIPE
 +
 +from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
++
++# The kernel masks partial Q and KV tiles. Skip empty launches only.
++MIN_PREFILL_TOKENS = 1
  
- # Use the existing split path for small prefill batches and decode.
- MIN_PREFILL_TOKENS = 1024
+ # PA_NZ payloads use 32-channel fragments. A K-scale tile holds 16 rows of
+ # adjacent scale pairs, one scale per fragment. All packet elements are bytes.
 @@ -27,244 +31,339 @@
  _HEAD_LAYOUTS = frozenset({(4, 1), (8, 1), (8, 2), (16, 1)})
  

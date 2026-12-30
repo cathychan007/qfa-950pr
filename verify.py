@@ -24,19 +24,25 @@ def main():
     for line in (root / "SHA256SUMS").read_text(encoding="utf8").splitlines():
         digest, name = line.split("  ", 1)
         assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
-    assert (root / rel).read_bytes() == (root / "gate-r3" / rel.name).read_bytes()
+    # The historical Gate benchmark keeps its original 1024-row dispatcher.
+    snapshot = root / "gate-r3" / rel.name
+    expected = snapshot.read_bytes().replace(b"MIN_PREFILL_TOKENS = 1024\n", b"MIN_PREFILL_TOKENS = 1\n")
+    assert expected != snapshot.read_bytes()
+    assert ast.dump(ast.parse((root / rel).read_bytes())) == ast.dump(ast.parse(expected))
     assert (root / "gate-r3/reference/optimized.py").read_bytes() == (root / ops / "optimized.py").read_bytes() == (root / "gate" / rel.name).read_bytes()
-    assert unchanged(root / rel) == unchanged(root / ops / "reverse.py")
+    assert unchanged(snapshot) == unchanged(root / ops / "reverse.py")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "qfa"
         shutil.copytree(root, work, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
         if shutil.which("git"):
-            for source, patch in [("original", "pr28504-to-final"), ("reverse", "reverse-to-gate")]:
-                shutil.copyfile(work / ops / (source + ".py"), work / rel)
+            for source, patch in [(work / ops / "original.py", "pr28504-to-final"),
+                                  (work / ops / "reverse.py", "reverse-to-gate"),
+                                  (snapshot, "short-prefill")]:
+                shutil.copyfile(source, work / rel)
                 subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=error",
                                 "patches/" + patch + ".patch"], cwd=work, check=True)
                 assert (work / rel).read_bytes() == (root / rel).read_bytes()
-            print("Both operator patches verified")
+            print("All three operator patches verified")
         else:
             print("No Git available. Skipping patch application.")
         py = [sys.executable, "-B"]
