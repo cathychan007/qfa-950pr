@@ -1,11 +1,5 @@
 # Ascend 950PR · QFA 算子交付包
 
-## 可选的纯 TLA 融合路径
-
-[cv123 · Attention 与 Gate 融合](fusion-cv123/README.md) 提供独立的 [Prefill 入口](fusion-cv123/prefill.py)。在 950PR 单卡模拟 TP2 的 32768 行测试中，384 次设备整链中位数为 **10.455 ms**，上版 TLA 前处理、CANN Attention 和独立 Gate 为 10.582 ms。均值分别为 10.559 和 10.545 ms。详见[复测数据](fusion-cv123/summary.csv)。原有独立接口保持不变。
-
-## 独立 Gate 路径
-
 当前主文件采用 [Gate 第三轮](gate-r3/README.md) 的独立实现，预处理不变。[44 个规格](gate-r3/final.csv) 中有 28 个对应原 TP1/TP2 表，几何平均相对原始 Triton 为 1.321×，相对上一版 TLA 为 1.030×。从 a189ec9 更新可使用 [增量补丁](gate-r3/a189ec9-to-gate-r3.patch)。在 gate-r3 目录执行 `bash retest.sh` 可单独复测。
 
 ## 上一版的历史报告
